@@ -43,7 +43,7 @@ export class IntercomCameraCard extends IntercomStream {
         const connectionChanged = previous && previous.connection !== hass?.connection;
         this._hass = hass;
         if (connectionChanged) this.disconnectImmediately();
-        if (this.fallbackImage) this.updateFallbackImage();
+        this.updateFallbackImage(connectionChanged ? undefined : previous);
         if (this.isConnected) this.buttons.updateStatefulButtons(previous);
         if (hass && (!previous || connectionChanged)) {
             if (this.config && !this.isConnected) this.getSignedPath().catch(() => {});
@@ -56,15 +56,16 @@ export class IntercomCameraCard extends IntercomStream {
     }
 
     getCardSize() {
-        return Math.ceil((this.getBoundingClientRect().height || 400) / 50);
+        return 8;
     }
 
     static getConfigForm() {
         return getConfigForm();
     }
 
-    static getStubConfig(hass) {
-        const entity = Object.keys(hass?.states ?? {}).find((id) => id.startsWith('camera.'));
+    static getStubConfig(hass, entities = Object.keys(hass?.states ?? {}), entitiesFallback = []) {
+        const isCamera = (id) => id.startsWith('camera.');
+        const entity = entities.find(isCamera) ?? entitiesFallback.find(isCamera);
         return entity
             ? { entity, talk: true, mobile_pan: true }
             : { stream: 'front_door', talk: true, mobile_pan: true };
@@ -179,10 +180,20 @@ export class IntercomCameraCard extends IntercomStream {
         if (!this.hasVideoSource()) this.showStatus('Camera source unavailable');
     }
 
-    updateFallbackImage() {
+    updateFallbackImage(previousHass) {
         const image = this.fallbackImage;
+        if (!image) return;
+
         const entity = this.config?.poster_entity || this.config?.entity;
         const picture = this.hass?.states?.[entity]?.attributes?.entity_picture;
+        if (
+            previousHass &&
+            previousHass.hassUrl === this.hass?.hassUrl &&
+            previousHass.states?.[entity]?.attributes?.entity_picture === picture
+        ) {
+            return;
+        }
+
         const url = picture ? this.hass.hassUrl(picture) || null : null;
         if (image.getAttribute('src') === url) return;
         image.hidden = true;

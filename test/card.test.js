@@ -99,9 +99,17 @@ test('configuration errors are reported at the boundary without mutating YAML', 
 test('native editor protects advanced settings and supplies a valid stub', () => {
     assert.throws(() => getConfigForm().assertConfig({ talk: { title: 'Answer' } }), /YAML/);
     const Card = customElements.get('intercom-camera-card');
-    assert.doesNotThrow(() =>
-        normalizeConfig(Card.getStubConfig({ states: { 'camera.door': {} } })),
+    const pickerHass = { states: { 'camera.door': {}, 'camera.gate': {} } };
+    assert.equal(normalizeConfig(Card.getStubConfig(pickerHass)).entity, 'camera.door');
+    assert.equal(
+        Card.getStubConfig(pickerHass, ['light.porch', 'camera.gate'], ['camera.door']).entity,
+        'camera.gate',
     );
+    assert.equal(
+        Card.getStubConfig(pickerHass, ['light.porch'], ['camera.door']).entity,
+        'camera.door',
+    );
+    assert.doesNotThrow(() => normalizeConfig(Card.getStubConfig(pickerHass, [], [])));
     assert.equal(Card.getConfigForm().schema[0].selector.entity.domain, 'camera');
 });
 
@@ -391,30 +399,44 @@ test('a Home Assistant still image covers a cold connection without reconnecting
     const element = card({ ...config, poster_entity: 'camera.door' });
     const image = element.$('.fallback-image');
     const generation = element.connectionGeneration;
-    let requestedPicture;
+    const requestedPictures = [];
+    const cameraPicture = '/api/camera_proxy/camera.door?token=test';
     assert.equal(element.video.classList.contains('loading'), true);
     assert.equal(element.video.hasAttribute('poster'), false);
     assert.equal(image.hidden, true);
 
-    element.hass = {
+    const posterHass = {
         ...hass,
         hassUrl: (picture) => {
-            requestedPicture = picture;
+            requestedPictures.push(picture);
             return 'data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=';
         },
         states: {
             ...states,
             'camera.door': {
                 state: 'idle',
-                attributes: { entity_picture: '/api/camera_proxy/camera.door?token=test' },
+                attributes: { entity_picture: cameraPicture },
             },
         },
     };
-    assert.equal(requestedPicture, '/api/camera_proxy/camera.door?token=test');
+    element.hass = posterHass;
+    assert.deepEqual(requestedPictures, [cameraPicture]);
     assert.ok(image.getAttribute('src').startsWith('data:image/gif;base64,'));
     image.dispatchEvent(new window.Event('load'));
     assert.equal(image.hidden, false);
     assert.equal(element.connectionGeneration, generation);
+
+    const updateCamera = (state, entity_picture) => {
+        element.hass = {
+            ...posterHass,
+            states: { ...states, 'camera.door': { state, attributes: { entity_picture } } },
+        };
+    };
+    updateCamera('streaming', cameraPicture);
+    assert.deepEqual(requestedPictures, [cameraPicture]);
+    const rotatedPicture = '/api/camera_proxy/camera.door?token=rotated';
+    updateCamera('idle', rotatedPicture);
+    assert.deepEqual(requestedPictures, [cameraPicture, rotatedPicture]);
 
     image.dispatchEvent(new window.Event('error'));
     assert.equal(image.hidden, true);
