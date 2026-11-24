@@ -4,8 +4,6 @@ var T="video,audio",S="video,audio,microphone",y="webrtc";var E="intercom-camera
     :host {
         display: block;
         height: 100%;
-        --intercom-height: calc(100dvh - 96px);
-        --intercom-height-mobile: calc(100dvh - 72px);
         --intercom-fit: cover;
     }
     ha-card {
@@ -16,7 +14,7 @@ var T="video,audio",S="video,audio,microphone",y="webrtc";var E="intercom-camera
         overflow: hidden;
     }
     :host([panel]) ha-card {
-        height: var(--intercom-height);
+        min-height: 0;
         border: 0;
         border-radius: 0;
         box-shadow: none;
@@ -211,12 +209,6 @@ var T="video,audio",S="video,audio,microphone",y="webrtc";var E="intercom-camera
         --control-fill: var(--talk-busy-background, var(--warning-color, #e6a23c));
         --control-hover: var(--control-fill);
         --control-border: var(--talk-busy-border, var(--overlay-border));
-    }
-    @media (max-width: 680px) {
-        :host([panel]) ha-card {
-            height: var(--intercom-height-mobile);
-            min-height: 360px;
-        }
     }
     @container (max-width: 680px) {
         .top-bar, .controls { --overlay-inset: var(--ha-space-2, 8px); }

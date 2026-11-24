@@ -3,8 +3,6 @@ export const CARD_TEMPLATE = `
     :host {
         display: block;
         height: 100%;
-        --intercom-height: calc(100dvh - 96px);
-        --intercom-height-mobile: calc(100dvh - 72px);
         --intercom-fit: cover;
     }
     ha-card {
@@ -15,7 +13,7 @@ export const CARD_TEMPLATE = `
         overflow: hidden;
     }
     :host([panel]) ha-card {
-        height: var(--intercom-height);
+        min-height: 0;
         border: 0;
         border-radius: 0;
         box-shadow: none;
@@ -210,12 +208,6 @@ export const CARD_TEMPLATE = `
         --control-fill: var(--talk-busy-background, var(--warning-color, #e6a23c));
         --control-hover: var(--control-fill);
         --control-border: var(--talk-busy-border, var(--overlay-border));
-    }
-    @media (max-width: 680px) {
-        :host([panel]) ha-card {
-            height: var(--intercom-height-mobile);
-            min-height: 360px;
-        }
     }
     @container (max-width: 680px) {
         .top-bar, .controls { --overlay-inset: var(--ha-space-2, 8px); }
