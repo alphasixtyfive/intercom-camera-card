@@ -4,7 +4,7 @@ import { readFile } from 'node:fs/promises';
 const files = {
     '/': ['test/preview.html', 'text/html'],
     '/intercom-camera-card.js': ['intercom-camera-card.js', 'text/javascript'],
-    '/webrtc/video-rtc.js': ['test/fixtures/video-rtc.js', 'text/javascript'],
+    '/webrtc/webrtc-camera.js': ['test/fixtures/video-rtc.js', 'text/javascript'],
 };
 http.createServer(async (request, response) => {
     const file = files[new URL(request.url, 'http://localhost').pathname];

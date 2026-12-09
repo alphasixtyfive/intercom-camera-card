@@ -1,5 +1,6 @@
 import { test, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { Window } from 'happy-dom';
 import { normalizeConfig, getConfigForm } from '../src/config.js';
@@ -19,30 +20,48 @@ for (const key of [
     Object.defineProperty(globalThis, key, { configurable: true, value: window[key] });
 }
 globalThis.window = window;
-const bundle = await build({
-    entryPoints: ['src/card.js'],
-    bundle: true,
-    write: false,
-    format: 'esm',
-    plugins: [
-        {
-            name: 'test-player',
-            setup(builder) {
-                builder.onResolve({ filter: /^\/webrtc\// }, () => ({
-                    path:
-                        process.env.INTERCOM_VIDEO_RTC_PATH ||
-                        new URL('./fixtures/video-rtc.js', import.meta.url).pathname.replace(
-                            /^\/([A-Z]:)/,
-                            '$1',
-                        ),
-                }));
+const playerFixture =
+    process.env.INTERCOM_VIDEO_RTC_PATH ??
+    fileURLToPath(new URL('./fixtures/video-rtc.js', import.meta.url));
+
+async function loadCard({ legacy = false } = {}) {
+    const bundle = await build({
+        entryPoints: ['src/card.js'],
+        bundle: true,
+        write: false,
+        format: 'esm',
+        plugins: [
+            {
+                name: 'test-player',
+                setup(builder) {
+                    builder.onResolve({ filter: /^\/webrtc\// }, ({ path }) => {
+                        const playerPath = legacy
+                            ? '/webrtc/video-rtc.js'
+                            : '/webrtc/webrtc-camera.js';
+                        return path === playerPath
+                            ? { path: playerFixture }
+                            : { path, namespace: 'other-player' };
+                    });
+                    builder.onLoad({ filter: /.*/, namespace: 'other-player' }, () => ({
+                        contents: legacy
+                            ? 'export const VideoRTC = undefined;'
+                            : 'throw new Error("The old player endpoint is unavailable");',
+                    }));
+                },
             },
-        },
-    ],
+        ],
+    });
+    const source = Buffer.from(bundle.outputFiles[0].text).toString('base64');
+    return import(`data:text/javascript;base64,${source}`);
+}
+
+const { IntercomCameraCard } = await loadCard();
+
+test('the bundled player loads without the old endpoint and legacy releases still work', async () => {
+    assert.equal(customElements.get('intercom-camera-card'), IntercomCameraCard);
+    const legacyModule = await loadCard({ legacy: true });
+    assert.equal(typeof legacyModule.IntercomCameraCard.prototype.connectedCallback, 'function');
 });
-await import(
-    `data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`
-);
 
 const states = {
     'light.porch': { state: 'off' },
@@ -321,13 +340,13 @@ test('signed connection requests coalesce and stale replies cannot connect', asy
     assert.equal(element.signing, false);
 });
 
-test('a signed path is shared by cards on the same HA connection until it expires', async (t) => {
+test('signatures are shared for the same source and connection until they expire', async (t) => {
     let now = Date.now();
     t.mock.method(Date, 'now', () => now);
     let requests = 0;
-    function detachedCard(connection) {
+    function detachedCard(connection, stream = config.stream) {
         const element = document.createElement('intercom-camera-card');
-        element.setConfig(config);
+        element.setConfig({ ...config, stream });
         element.hass = {
             ...hass,
             connection,
@@ -343,9 +362,12 @@ test('a signed path is shared by cards on the same HA connection until it expire
     assert.equal(requests, 1);
     assert.notEqual(await detachedCard({}).getSignedPath(), first);
     assert.equal(requests, 2);
+    assert.notEqual(await detachedCard(connection, 'other-camera').getSignedPath(), first);
+    assert.equal(await element.getSignedPath(), first);
+    assert.equal(requests, 3);
     now += 20_000;
     assert.notEqual(await element.getSignedPath(), first);
-    assert.equal(requests, 3);
+    assert.equal(requests, 4);
 });
 
 test('switching HA connections discards the previous session’s pending signature', async () => {
@@ -445,20 +467,36 @@ test('a Home Assistant still image covers a cold connection without reconnecting
     assert.equal(image.getAttribute('src'), null);
 });
 
-test('signaling URL preserves HA signing and encodes sources safely', () => {
-    const element = card({
+test('the complete stream query is signed before the socket opens', async () => {
+    const element = document.createElement('intercom-camera-card');
+    const sources = [];
+    const socketUrls = [];
+    element.openSocket = () => socketUrls.push(element.wsURL);
+    element.setConfig({
         entity: 'camera.door',
         alternate_stream: 'door sub',
         server: 'http://go2rtc:1984',
     });
-    let url = new URL(element.buildWebSocketUrl('/api/webrtc/ws?authSig=abc'));
-    assert.equal(url.protocol, 'wss:');
-    assert.equal(url.searchParams.get('authSig'), 'abc');
-    assert.equal(url.searchParams.get('entity'), 'camera.door');
-    element.streamVariant = 'alternate';
-    url = new URL(element.buildWebSocketUrl('/api/webrtc/ws?authSig=abc'));
-    assert.equal(url.searchParams.get('url'), 'door sub');
-    assert.equal(url.searchParams.has('entity'), false);
+    element.hass = {
+        ...hass,
+        callWS: async ({ path }) => {
+            sources.push(path);
+            return { path: `${path}&authSig=issued-for-this-path` };
+        },
+    };
+    document.body.append(element);
+    await new Promise(setImmediate);
+    element.toggleStreamVariant();
+    await new Promise(setImmediate);
+
+    assert.deepEqual(sources, [
+        '/api/webrtc/ws?entity=camera.door&server=http%3A%2F%2Fgo2rtc%3A1984',
+        '/api/webrtc/ws?url=door+sub&server=http%3A%2F%2Fgo2rtc%3A1984',
+    ]);
+    assert.deepEqual(
+        socketUrls,
+        sources.map((path) => `wss://ha.example${path}&authSig=issued-for-this-path`),
+    );
 });
 
 test('a signing error ends Talk before retrying', async (t) => {
@@ -653,7 +691,7 @@ test('poster encoding is bounded and discarded after navigation', (t) => {
         allocations++;
         return 'blob:poster';
     });
-    element.capturePoster();
+    element.poster.capture();
     assert.equal(canvas.width, 1280);
     assert.equal(canvas.height, 720);
     element.remove();

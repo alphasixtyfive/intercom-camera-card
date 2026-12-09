@@ -10,7 +10,9 @@ The camera scene in this screenshot is generated. The buttons match the front ga
 
 ## What you need
 
-Install [WebRTC Camera](https://github.com/AlexxIT/WebRTC) and set up your stream in go2rtc. This card uses WebRTC Camera's `/webrtc/video-rtc.js` and `/api/webrtc/ws` endpoints; Home Assistant's built-in go2rtc integration does not provide them.
+Install [WebRTC Camera](https://github.com/AlexxIT/WebRTC) and set up your stream in go2rtc. The card uses WebRTC Camera's player module and WebSocket endpoint. It supports the player bundled with WebRTC Camera 3.7 and the separate player module used by older releases.
+
+With WebRTC Camera 3.7, use a Home Assistant camera entity for users who are not administrators. WebRTC Camera requires administrator access for named go2rtc streams, direct URLs, and custom servers.
 
 For Talk, your camera and go2rtc stream must support two-way audio. Open Home Assistant through HTTPS or localhost so the browser can use your microphone.
 
@@ -156,7 +158,7 @@ On a small screen, drag the video horizontally to adjust the crop. The card reme
 ## Troubleshooting
 
 - **Card missing:** Check that the JavaScript resource is loaded as a module, then refresh your browser.
-- **Video missing:** Check the stream in go2rtc and make sure WebRTC Camera provides `/webrtc/video-rtc.js`.
+- **Video missing:** Check that WebRTC Camera is loaded and that the selected camera or go2rtc stream works in Home Assistant.
 - **Talk missing:** Check HTTPS or localhost, microphone permission, and whether your go2rtc source supports talkback. A plain receive-only RTSP stream may show video without supporting Talk.
 - **Buttons do nothing:** Check the entity IDs, player, and `tap_action` in your card YAML.
 

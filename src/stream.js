@@ -1,4 +1,4 @@
-import { VideoRTC } from '/webrtc/video-rtc.js';
+import * as webRtcCamera from '/webrtc/webrtc-camera.js';
 import {
     CAMERA_MEDIA,
     TALK_MEDIA,
@@ -9,10 +9,11 @@ import {
     DEFAULT_ALTERNATE_STREAM_LABEL,
 } from './defaults.js';
 import { readPreference, writePreference } from './preferences.js';
+import { VideoPoster } from './poster.js';
 
-const CACHED_FRAME_LIFETIME_MS = 2 * 60 * 1000;
-const MAX_CACHED_FRAMES = 4;
-const cachedFrames = new Map();
+// WebRTC Camera 3.7 exports the player from its combined module.
+const VideoRTC = webRtcCamera.VideoRTC ?? (await import('/webrtc/video-rtc.js')).VideoRTC;
+
 const signedPaths = new WeakMap();
 
 export class IntercomStream extends VideoRTC {
@@ -29,9 +30,7 @@ export class IntercomStream extends VideoRTC {
         this.talking = false;
         this.streamVariant = 'primary';
         this.localMicrophoneTracks = [];
-        this.posterGeneration = 0;
-        this.posterURL = null;
-        this.posterCapturePending = false;
+        this.poster = new VideoPoster(this);
         this.hasPlayedFrame = false;
         this.playbackGeneration = -1;
         this.playbackMicrophoneRequested = false;
@@ -118,14 +117,15 @@ export class IntercomStream extends VideoRTC {
         return this.hasAlternateStream() && this.streamVariant === 'alternate';
     }
 
-    activeVideoSource() {
-        return this.useAlternateStream()
-            ? this.config.alternate_stream
-            : this.config.stream || this.config.url;
+    selectedSource() {
+        if (this.useAlternateStream()) return { url: this.config.alternate_stream };
+        if (this.config?.entity) return { entity: this.config.entity };
+        const url = this.config?.stream || this.config?.url;
+        return url ? { url } : null;
     }
 
     hasVideoSource() {
-        return Boolean(this.config?.entity || this.config?.stream || this.config?.url);
+        return this.selectedSource() !== null;
     }
 
     streamLabel(variant = this.streamVariant) {
@@ -153,7 +153,8 @@ export class IntercomStream extends VideoRTC {
 
     onconnect() {
         if (!this.config || !this.hass) return false;
-        if (!this.hasVideoSource()) {
+        const requestPath = this.streamRequestPath();
+        if (!requestPath) {
             this.showStatus('Camera source unavailable');
             return false;
         }
@@ -171,21 +172,17 @@ export class IntercomStream extends VideoRTC {
         this.pendingConnectStatus = undefined;
         if (status) this.showStatus(status, 0, 'center');
         this.video.classList.add('loading');
-        this.showCachedFrame();
+        this.poster.showCached(this.frameCacheKey());
 
-        this.getSignedPath()
+        this.getSignedPath(requestPath)
             .then((path) => {
                 if (!this.canStartConnection(generation)) return;
                 this.signing = false;
 
-                this.wsURL = this.buildWebSocketUrl(path);
-                if (!this.wsURL) {
-                    this.showStatus('Camera source unavailable');
-                    this.setTalkBusy(false);
-                    return;
-                }
-
-                this.openSocket(generation);
+                const url = new URL(this.hass.hassUrl(path));
+                url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+                this.wsURL = url.href;
+                this.openSocket(generation, requestPath);
             })
             .catch((err) => {
                 this.connectionFailed(err, generation);
@@ -194,21 +191,30 @@ export class IntercomStream extends VideoRTC {
         return true;
     }
 
-    getSignedPath() {
-        const key = this.hass.connection ?? this;
-        const cached = signedPaths.get(key);
-        if (cached && Date.now() < cached.expiresAt) return cached.request;
+    getSignedPath(path = this.streamRequestPath()) {
+        const session = this.hass.connection ?? this;
+        let paths = signedPaths.get(session);
+        if (!paths) {
+            paths = new Map();
+            signedPaths.set(session, paths);
+        }
 
-        // Reuse a path within the same HA session for less than its 30-second lifetime.
-        const expiresAt = Date.now() + 20_000;
+        const now = Date.now();
+        for (const [key, entry] of paths) {
+            if (entry.expiresAt <= now) paths.delete(key);
+        }
+        const cached = paths.get(path);
+        if (cached) return cached.request;
+
+        // HA signs the complete query. Reuse it only for the same source and session.
         const request = this.hass
-            .callWS({ type: 'auth/sign_path', path: '/api/webrtc/ws' })
-            .then(({ path }) => path)
+            .callWS({ type: 'auth/sign_path', path })
+            .then(({ path: signedPath }) => signedPath)
             .catch((error) => {
-                if (signedPaths.get(key)?.request === request) signedPaths.delete(key);
+                if (paths.get(path)?.request === request) paths.delete(path);
                 throw error;
             });
-        signedPaths.set(key, { expiresAt, request });
+        paths.set(path, { expiresAt: now + 20_000, request });
         return request;
     }
 
@@ -218,57 +224,22 @@ export class IntercomStream extends VideoRTC {
         );
     }
 
-    buildWebSocketUrl(path) {
-        const params = new URLSearchParams();
-        if (this.config.entity && !this.useAlternateStream()) {
-            params.set('entity', this.config.entity);
-        } else if (this.activeVideoSource()) {
-            params.set('url', this.activeVideoSource());
-        } else {
-            return '';
-        }
-        if (this.config.server) {
-            params.set('server', this.config.server);
-        }
+    streamRequestPath() {
+        const source = this.selectedSource();
+        if (!source) return '';
 
-        const separator = path.includes('?') ? '&' : '?';
-        return `ws${this.hass.hassUrl(path).substring(4)}${separator}${params}`;
+        const params = new URLSearchParams(source);
+        if (this.config.server) params.set('server', this.config.server);
+
+        return `/api/webrtc/ws?${params}`;
     }
 
     frameCacheKey() {
-        const source = this.useAlternateStream()
-            ? this.config.alternate_stream
-            : this.config.entity || this.activeVideoSource();
-        return `${this.config.server || ''}:${source}`;
+        const source = this.selectedSource();
+        return `${this.config.server || ''}:${source?.entity ?? source?.url}`;
     }
 
-    showCachedFrame() {
-        if (this.posterURL || this.posterCapturePending) return;
-        const key = this.frameCacheKey();
-        const cached = cachedFrames.get(key);
-        if (!cached) return;
-        if (Date.now() - cached.savedAt > CACHED_FRAME_LIFETIME_MS) {
-            cachedFrames.delete(key);
-            return;
-        }
-        this.setPoster(cached.blob);
-    }
-
-    cacheLastFrame() {
-        if (!this.hasPlayedFrame || !this.video.videoWidth || !this.video.videoHeight) return;
-        const source = this.frameCacheKey();
-        const capturedAt = Date.now();
-        encodeFrame(this.video, 640, 360, 0.6, (blob) => {
-            if (!blob || (cachedFrames.get(source)?.savedAt ?? 0) > capturedAt) return;
-            cachedFrames.delete(source);
-            cachedFrames.set(source, { blob, savedAt: capturedAt });
-            if (cachedFrames.size > MAX_CACHED_FRAMES) {
-                cachedFrames.delete(cachedFrames.keys().next().value);
-            }
-        });
-    }
-
-    openSocket(generation) {
+    openSocket(generation, requestPath) {
         const socket = new WebSocket(this.wsURL);
         this.ws = socket;
         this.wsState = WebSocket.CONNECTING;
@@ -294,7 +265,7 @@ export class IntercomStream extends VideoRTC {
         socket.addEventListener('close', () => {
             if (!current() || this.pcState === WebSocket.OPEN) return;
             if (this.wsState === WebSocket.CONNECTING) {
-                signedPaths.delete(this.hass?.connection ?? this);
+                signedPaths.get(this.hass?.connection ?? this)?.delete(requestPath);
             }
             this.restartPeer();
         });
@@ -351,7 +322,7 @@ export class IntercomStream extends VideoRTC {
         clearTimeout(this.connectionTimeout);
         this.connectionTimeout = 0;
         this.reconnectAttempts = 0;
-        this.clearPoster();
+        this.poster.clear();
         this.video.classList.remove('loading');
         this.hasPlayedFrame = true;
         if (this.talking && this.playbackMicrophoneRequested && this.hasLiveMicrophoneTrack()) {
@@ -426,15 +397,15 @@ export class IntercomStream extends VideoRTC {
 
         const { ws, pc, video } = this;
         if (keepFrame) {
-            if (pc) this.capturePoster();
+            if (pc) this.poster.capture();
         } else {
-            this.cacheLastFrame();
+            if (this.hasPlayedFrame) this.poster.remember(this.frameCacheKey());
             this.hasPlayedFrame = false;
             if (this.talking) this.setTalking(false);
             this.pendingConnectStatus = undefined;
             this.setTalkBusy(false);
             this.showStatus('');
-            this.clearPoster();
+            this.poster.clear();
         }
 
         this.ws = null;
@@ -601,32 +572,6 @@ export class IntercomStream extends VideoRTC {
         }
     }
 
-    capturePoster() {
-        if (!this.video?.videoWidth || !this.video.videoHeight) return;
-
-        const generation = ++this.posterGeneration;
-        this.posterCapturePending = true;
-        encodeFrame(this.video, 1280, 720, 0.82, (blob) => {
-            if (generation !== this.posterGeneration) return;
-            this.posterCapturePending = false;
-            if (blob && this.isConnected) this.setPoster(blob);
-        });
-    }
-
-    setPoster(blob) {
-        if (this.posterURL) URL.revokeObjectURL(this.posterURL);
-        this.posterURL = URL.createObjectURL(blob);
-        this.video.poster = this.posterURL;
-    }
-
-    clearPoster() {
-        this.posterGeneration++;
-        this.posterCapturePending = false;
-        if (this.posterURL) URL.revokeObjectURL(this.posterURL);
-        this.posterURL = null;
-        this.video?.removeAttribute('poster');
-    }
-
     // VideoRTC's offer callbacks do not guard against an obsolete peer or catch
     // rejected offers. Keep signaling scoped to the connection that created it.
     onwebrtc() {
@@ -711,19 +656,5 @@ export class IntercomStream extends VideoRTC {
         this.ondisconnect();
         this.showStatus('Connection error', 3200);
         this.scheduleReconnect();
-    }
-}
-
-function encodeFrame(video, maxWidth, maxHeight, quality, onBlob) {
-    try {
-        const canvas = document.createElement('canvas');
-        const scale = Math.min(1, maxWidth / video.videoWidth, maxHeight / video.videoHeight);
-        canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
-        canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
-        canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
-        canvas.toBlob(onBlob, 'image/jpeg', quality);
-    } catch (err) {
-        console.debug(err);
-        onBlob(null);
     }
 }
