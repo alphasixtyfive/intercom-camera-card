@@ -1,10 +1,14 @@
 import {
-    BUTTON_COOLDOWN_MS,
-    DEFAULT_TTS_ENTITY,
-    UNAVAILABLE_ENTITY_STATES,
-    SOUND_BASE_PATH,
-    BUTTON_STYLE_PRESETS,
-} from './defaults.js';
+    asArray,
+    buildButton,
+    buttonPlayers,
+    entityDomain,
+    entityTitle,
+    isAudioAction,
+    isUnavailableState,
+    playerFromAction,
+    unavailableButton,
+} from './button-config.js';
 
 export class IntercomButtons {
     constructor(card) {
@@ -32,10 +36,10 @@ export class IntercomButtons {
         for (const config of this.config.buttons) {
             const position = config.position || 'left';
             const group = position === 'right' ? this.rightButtons : this.leftButtons;
-            const button = this.normalizeButton(config, `${position}-${group.length}`);
-            button.dependencies = [
-                ...new Set([button.entity, ...this.buttonPlayers(button)]),
-            ].filter(Boolean);
+            const button = buildButton(config, `${position}-${group.length}`, this.config);
+            button.dependencies = [...new Set([button.entity, ...buttonPlayers(button)])].filter(
+                Boolean,
+            );
             group.push(button);
         }
     }
@@ -43,271 +47,6 @@ export class IntercomButtons {
     dispose() {
         for (const timer of this.cooldowns.values()) clearTimeout(timer);
         this.cooldowns.clear();
-    }
-
-    normalizeButton(button, id) {
-        const defaults = this.buttonDefaults(button);
-        const merged = {
-            ...defaults,
-            ...button,
-            states: Object.assign(Object.create(null), defaults.states),
-        };
-        for (const [state, override] of Object.entries(button.states ?? {})) {
-            merged.states[state] = { ...merged.states[state], ...override };
-            if (override.tap_action) {
-                merged.states[state].tap_action = this.normalizeLovelaceAction(override.tap_action);
-            }
-        }
-        let fallbackTitle = 'Run action';
-        if (button.sound) fallbackTitle = 'Play sound';
-        else if (button.tts || button.message) fallbackTitle = 'Play message';
-        const title = merged.title || this.defaultButtonTitle(merged) || fallbackTitle;
-        const tapAction = this.normalizeLovelaceAction(
-            button.tap_action || defaults.tap_action || button,
-        );
-
-        return {
-            id,
-            entity: button.entity || defaults.entity,
-            title,
-            icon: merged.icon || 'mdi:circle',
-            color: merged.color || '#f3f7ff',
-            background: merged.background,
-            hover_background: merged.hover_background,
-            border: merged.border,
-            audio: Boolean(merged.audio ?? this.isAudioAction(tapAction)),
-            disabled: merged.disabled ?? false,
-            hidden: merged.hidden ?? false,
-            player: merged.player || this.playerFromAction(tapAction),
-            states: merged.states || {},
-            success_status: merged.success_status,
-            cooldown: merged.cooldown ?? BUTTON_COOLDOWN_MS,
-            tap_action: tapAction,
-        };
-    }
-
-    buttonDefaults(button) {
-        if (button.sound) return this.soundButtonDefaults(button);
-        if (button.tts || button.message) return this.ttsButtonDefaults(button);
-
-        const domain = this.entityDomain(button.entity);
-        if (domain === 'light') return this.lightButtonDefaults(button);
-        if (domain === 'cover') return this.coverButtonDefaults(button);
-
-        return this.appearanceDefaults(button.appearance);
-    }
-
-    soundButtonDefaults(button) {
-        const player = button.player || this.config.player;
-        if (!player) {
-            return {
-                ...this.appearanceDefaults(button.appearance || 'alert'),
-                audio: true,
-                icon: button.icon || 'mdi:bullhorn',
-            };
-        }
-
-        return {
-            ...this.appearanceDefaults(button.appearance || 'alert'),
-            audio: true,
-            player,
-            icon: button.icon || 'mdi:bullhorn',
-            tap_action: {
-                action: 'perform-action',
-                perform_action: 'media_player.play_media',
-                target: { entity_id: player },
-                data: {
-                    media_content_type: 'music',
-                    media_content_id: this.resolveMediaPath(button.sound),
-                },
-            },
-        };
-    }
-
-    ttsButtonDefaults(button) {
-        const player = button.player || this.config.player;
-        const message = button.tts || button.message;
-        const ttsEntity = button.tts_entity || this.config.tts_entity || DEFAULT_TTS_ENTITY;
-        if (!player || !message || !ttsEntity) {
-            return {
-                ...this.appearanceDefaults(button.appearance || 'alert'),
-                audio: true,
-                icon: button.icon || 'mdi:message-alert',
-            };
-        }
-
-        return {
-            ...this.appearanceDefaults(button.appearance || 'alert'),
-            audio: true,
-            player,
-            icon: button.icon || 'mdi:message-alert',
-            success_status: button.success_status || 'Playing message',
-            tap_action: {
-                action: 'perform-action',
-                perform_action: 'tts.speak',
-                target: { entity_id: ttsEntity },
-                data: {
-                    media_player_entity_id: player,
-                    message,
-                    cache: button.cache ?? true,
-                },
-            },
-        };
-    }
-
-    lightButtonDefaults(button) {
-        const title = button.title || this.defaultButtonTitle(button) || 'Light';
-
-        return {
-            ...this.appearanceDefaults('light'),
-            icon: button.icon || 'mdi:lightbulb-off-outline',
-            tap_action: this.performActionConfig('light.toggle', button.entity),
-            states: {
-                on: {
-                    ...this.appearanceDefaults('light_on'),
-                    title: `${title} on`,
-                    icon: 'mdi:lightbulb-on',
-                },
-                off: {
-                    ...this.appearanceDefaults('light'),
-                    title: `${title} off`,
-                    icon: button.icon || 'mdi:lightbulb-off-outline',
-                },
-                unavailable: this.unavailableButtonConfig(
-                    { title },
-                    'unavailable',
-                    undefined,
-                    'mdi:lightbulb-alert',
-                ),
-                unknown: this.unavailableButtonConfig(
-                    { title },
-                    'unknown',
-                    undefined,
-                    'mdi:lightbulb-alert',
-                ),
-            },
-        };
-    }
-
-    coverButtonDefaults(button) {
-        const title = button.title || this.defaultButtonTitle(button) || 'Cover';
-        const closedIcon = button.icon || this.defaultCoverIcon(button, false);
-        const openIcon = this.defaultCoverIcon(button, true);
-        const appearance = button.appearance || 'primary';
-
-        return {
-            ...this.appearanceDefaults(appearance),
-            icon: closedIcon,
-            states: {
-                closed: {
-                    ...this.appearanceDefaults(appearance),
-                    title: `Open ${title}`,
-                    icon: closedIcon,
-                    success_status: `Opening ${title}`,
-                    tap_action: this.performActionConfig('cover.open_cover', button.entity),
-                },
-                open: {
-                    ...this.appearanceDefaults(appearance),
-                    title: `Close ${title}`,
-                    icon: openIcon,
-                    success_status: `Closing ${title}`,
-                    tap_action: this.performActionConfig('cover.close_cover', button.entity),
-                },
-                opening: {
-                    ...this.appearanceDefaults('warning'),
-                    title: `${title} opening`,
-                    icon: openIcon,
-                    disabled: true,
-                },
-                closing: {
-                    ...this.appearanceDefaults('warning'),
-                    title: `${title} closing`,
-                    icon: closedIcon,
-                    disabled: true,
-                },
-                unavailable: this.unavailableButtonConfig({ title }),
-                unknown: this.unavailableButtonConfig({ title }, 'unknown'),
-            },
-        };
-    }
-
-    appearanceDefaults(appearance) {
-        return { ...(BUTTON_STYLE_PRESETS[appearance] || {}) };
-    }
-
-    performActionConfig(actionName, entityId) {
-        if (!entityId) return undefined;
-
-        return {
-            action: 'perform-action',
-            perform_action: actionName,
-            target: { entity_id: entityId },
-        };
-    }
-
-    resolveMediaPath(path) {
-        if (!path) return path;
-        if (path.startsWith('/') || path.includes('://')) return path;
-        return SOUND_BASE_PATH + path;
-    }
-
-    defaultCoverIcon(button, open) {
-        const label = `${button.title || ''} ${button.entity || ''}`.toLowerCase();
-        if (label.includes('gate')) return open ? 'mdi:gate-open' : 'mdi:gate';
-        return open ? 'mdi:garage-open' : 'mdi:garage';
-    }
-
-    entityDomain(entityId) {
-        return typeof entityId === 'string' ? entityId.split('.', 1)[0] : undefined;
-    }
-
-    defaultButtonTitle(button) {
-        const entityId = button.entity || '';
-        const objectId = entityId.includes('.') ? entityId.split('.')[1] : '';
-        if (!objectId) return '';
-        return objectId.replace(/_/g, ' ').replace(/\b\w/g, (letter) => letter.toUpperCase());
-    }
-
-    normalizeLovelaceAction(action) {
-        if (!action) return undefined;
-
-        if (action.tap_action) return this.normalizeLovelaceAction(action.tap_action);
-        if (action.action) return { ...action };
-        if (action.perform_action) return { action: 'perform-action', ...action };
-        if (action.entity) {
-            return {
-                action: 'more-info',
-                entity: action.entity,
-            };
-        }
-
-        return { action: 'none' };
-    }
-
-    isAudioAction(action) {
-        const actionName = action?.perform_action || action?.service;
-        return actionName === 'media_player.play_media' || actionName === 'tts.speak';
-    }
-
-    playerFromAction(action) {
-        if (!this.isAudioAction(action)) return undefined;
-
-        const actionName = action?.perform_action || action?.service;
-        const data = action.data || action.service_data;
-        const entityId =
-            actionName === 'tts.speak'
-                ? data?.media_player_entity_id
-                : action?.target?.entity_id || data?.entity_id || action?.entity;
-        const players = this.asArray(entityId).filter(
-            (entity) => this.entityDomain(entity) === 'media_player',
-        );
-        if (!players.length) return undefined;
-        return players.length === 1 ? players[0] : players;
-    }
-
-    asArray(value) {
-        if (Array.isArray(value)) return value;
-        return value ? [value] : [];
     }
 
     renderActionButtons() {
@@ -383,11 +122,11 @@ export class IntercomButtons {
 
     stateConfigForButton(config, state) {
         if (!state) return {};
-        if (this.isUnavailableState(state)) {
+        if (isUnavailableState(state)) {
             return (
                 config.states?.[state] ||
                 config.states?.unavailable ||
-                this.unavailableButtonConfig(config, state)
+                unavailableButton(config, { state })
             );
         }
         return config.states[state] || config.states.default || {};
@@ -399,7 +138,7 @@ export class IntercomButtons {
             : undefined;
         const stateConfig = this.stateConfigForButton(config, state);
         const action = stateConfig.tap_action || config.tap_action;
-        const audio = config.audio || this.isAudioAction(action);
+        const audio = config.audio || isAudioAction(action);
         const overrides = audio
             ? { ...stateConfig, ...this.audioPlayerAvailabilityConfig(config, action) }
             : stateConfig;
@@ -419,47 +158,25 @@ export class IntercomButtons {
     }
 
     audioPlayerAvailabilityConfig(config, action) {
-        const target = this.playerFromAction(action) || config.player;
-        const players = this.asArray(target).filter(
-            (player) => this.entityDomain(player) === 'media_player',
-        );
-        if (!players.length)
-            return this.unavailableButtonConfig(
-                config,
-                'unavailable',
-                'Audio target unavailable',
-                'mdi:speaker-off',
-            );
+        const target = playerFromAction(action) || config.player;
+        const players = asArray(target).filter((player) => entityDomain(player) === 'media_player');
+        if (!players.length) {
+            return unavailableButton(config, {
+                title: 'Audio target unavailable',
+                icon: 'mdi:speaker-off',
+            });
+        }
 
         const unavailablePlayer = players.find((player) => !this.entityAvailable(player));
         if (!unavailablePlayer) return {};
 
-        const title = `${config.title || this.defaultButtonTitle({ entity: unavailablePlayer }) || 'Audio'} unavailable`;
-        return this.unavailableButtonConfig(config, 'unavailable', title, 'mdi:speaker-off');
-    }
-
-    unavailableButtonConfig(
-        config,
-        state = 'unavailable',
-        title,
-        icon = 'mdi:alert-circle-outline',
-    ) {
-        const label = config.title || this.defaultButtonTitle(config) || 'Button';
-        return {
-            ...this.appearanceDefaults('disabled'),
-            title: title || `${label} ${state}`,
-            icon,
-            disabled: true,
-        };
-    }
-
-    isUnavailableState(state) {
-        return UNAVAILABLE_ENTITY_STATES.has(state);
+        const title = `${config.title || entityTitle(unavailablePlayer) || 'Audio'} unavailable`;
+        return unavailableButton(config, { title, icon: 'mdi:speaker-off' });
     }
 
     entityAvailable(entityId) {
         const state = this.hass?.states?.[entityId]?.state;
-        return Boolean(state) && !this.isUnavailableState(state);
+        return Boolean(state) && !isUnavailableState(state);
     }
 
     setOptionalVar(element, name, value) {
@@ -470,33 +187,19 @@ export class IntercomButtons {
         }
     }
 
-    buttonPlayers(button) {
-        const actions = [
-            button.tap_action,
-            ...Object.values(button.states).map((state) => state.tap_action),
-        ];
-        return [
-            ...new Set([
-                ...this.asArray(button.player),
-                ...actions.flatMap((action) => this.asArray(this.playerFromAction(action))),
-            ]),
-        ];
-    }
-
     audioPlayers() {
         const players = [
             this.config?.player,
             ...[...this.leftButtons, ...this.rightButtons].flatMap((button) =>
-                this.buttonPlayers(button),
+                buttonPlayers(button),
             ),
-        ].flatMap((value) => this.asArray(value));
+        ].flatMap((value) => asArray(value));
 
         return [
             ...new Set(
                 players.filter(
                     (player) =>
-                        this.entityDomain(player) === 'media_player' &&
-                        this.entityAvailable(player),
+                        entityDomain(player) === 'media_player' && this.entityAvailable(player),
                 ),
             ),
         ];

@@ -292,9 +292,7 @@ export class IntercomStream extends VideoRTC {
         this.onmessage.intercom = (msg) => {
             if (msg.type !== 'error') return;
             console.warn(msg.value);
-            this.ondisconnect();
-            this.showStatus(msg.value ? 'Unable to connect to the camera' : 'Stream error', 3200);
-            this.scheduleReconnect();
+            this.restartPeer(msg.value ? 'Unable to connect to the camera' : 'Stream error', 3200);
         };
         this.onwebrtc();
     }
@@ -548,11 +546,12 @@ export class IntercomStream extends VideoRTC {
         this.onconnect();
     }
 
-    scheduleReconnect(delay) {
+    scheduleReconnect() {
         this.clearReconnectTimers();
-        const wait =
-            delay ??
-            Math.min(1000 * 2 ** Math.min(this.reconnectAttempts, 4), this.RECONNECT_TIMEOUT);
+        const wait = Math.min(
+            1000 * 2 ** Math.min(this.reconnectAttempts, 4),
+            this.RECONNECT_TIMEOUT,
+        );
         this.reconnectAttempts++;
         const generation = this.connectionGeneration;
         this.reconnectTID = setTimeout(() => {
@@ -644,17 +643,15 @@ export class IntercomStream extends VideoRTC {
             .catch((error) => this.connectionFailed(error, generation));
     }
 
-    restartPeer() {
+    restartPeer(status = 'Reconnecting video', timeout = 0) {
         this.ondisconnect();
-        this.showStatus('Reconnecting video', 0, 'center');
+        this.showStatus(status, timeout, timeout ? 'corner' : 'center');
         this.scheduleReconnect();
     }
 
     connectionFailed(error, generation) {
         if (generation !== this.connectionGeneration) return;
         console.warn('Intercom WebRTC connection failed', error);
-        this.ondisconnect();
-        this.showStatus('Connection error', 3200);
-        this.scheduleReconnect();
+        this.restartPeer('Connection error', 3200);
     }
 }
